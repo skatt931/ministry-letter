@@ -427,6 +427,35 @@ let AC, master, music, sfx, verb, NB, muted = false;
 const mtof = m => 440 * 2 ** ((m - 69) / 12);
 const PAN = v => { if (AC.createStereoPanner) { const p = AC.createStereoPanner(); p.pan.value = v; return p; } return AC.createGain(); };
 
+/* iPhones (Safari, and Chrome, which uses the same engine) mute Web Audio when the
+   Ring/Silent switch is on. Declaring the page as media playback, and looping a silent
+   media clip started by a tap, moves it to the "playback" audio category, which ignores
+   the switch, as music and video apps do. Must be called from inside a tap or click. */
+let mediaEl = null;
+function silentWav() {
+  const rate = 8000, n = rate / 2, b = new ArrayBuffer(44 + n * 2), v = new DataView(b);
+  const w = (o, s) => [...s].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
+  w(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); w(8, 'WAVE'); w(12, 'fmt ');
+  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  w(36, 'data'); v.setUint32(40, n * 2, true);
+  return URL.createObjectURL(new Blob([b], { type: 'audio/wav' }));
+}
+function mediaUnlock() {
+  try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch (e) {}
+  if (!mediaEl) {
+    mediaEl = document.createElement('audio');
+    mediaEl.src = silentWav(); mediaEl.loop = true; mediaEl.preload = 'auto';
+    mediaEl.setAttribute('playsinline', ''); mediaEl.disableRemotePlayback = true;
+  }
+  const p = mediaEl.play(); if (p) p.catch(() => {});
+}
+/* iOS can also pause the audio (a call, another app, the screen locking); the next tap brings it back */
+function wake() {
+  if (!AC || muted || document.hidden) return;
+  if (AC.state !== 'running' || (mediaEl && mediaEl.paused)) { mediaUnlock(); AC.resume().catch(() => {}); }
+}
+
 function audioInit() {
   if (AC) return;
   try { AC = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { AC = null; return; }
@@ -956,8 +985,9 @@ async function reset() {
    Wiring
    ========================================================= */
 $('begin').addEventListener('click', async () => {
+  mediaUnlock();
   audioInit();
-  if (AC && AC.state === 'suspended') { try { await AC.resume(); } catch (e) {} }
+  if (AC && AC.state !== 'running') { try { await AC.resume(); } catch (e) {} }
   $('veil').classList.add('gone');
   snd.classList.add('show');
   setTimeout(() => $('veil').remove(), 2000);
@@ -979,13 +1009,15 @@ again.addEventListener('click', reset);
 snd.addEventListener('click', () => {
   muted = !muted; snd.setAttribute('aria-pressed', String(!muted));
   if (!AC) return;
-  if (!muted && AC.state === 'suspended') AC.resume();
+  if (!muted) { mediaUnlock(); AC.resume().catch(() => {}); }
   master.gain.setTargetAtTime(muted ? .0001 : .9, AC.currentTime, .25);
 });
 document.addEventListener('visibilitychange', () => {
   if (!AC) return;
-  if (document.hidden) AC.suspend(); else if (!muted) AC.resume();
+  if (document.hidden) { AC.suspend(); if (mediaEl) mediaEl.pause(); }
+  else if (!muted) { AC.resume().catch(() => {}); if (mediaEl) mediaEl.play().catch(() => {}); }
 });
+for (const ev of ['touchend', 'click', 'keydown']) document.addEventListener(ev, wake, { capture: true, passive: true });
 addEventListener('resize', () => {
   sizeCanvas();
   if (state === 'veil' || state === 'ready' || state === 'open' || (state === 'sealed' && document.activeElement !== spellIn)) fit();
